@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Build Release
+        run: dotnet build --configuration Release --no-restore
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Run tests with coverage
+        run: dotnet test --configuration Release --no-restore --logger "console;verbosity=minimal" --collect:"XPlat Code Coverage" --results-directory ./coverage
+
+      - name: Check code coverage threshold
+        run: |
+          # Check if coverage file exists and extract coverage percentage
+          COVERAGE_FILE=$(find ./coverage -name "coverage.cobertura.xml" | head -1)
+          if [ ! -f "$COVERAGE_FILE" ]; then
+            echo "Coverage file not found!"
+            exit 1
+          fi
+          
+          # Extract line coverage percentage from cobertura XML
+          COVERAGE=$(grep -oP 'line-rate="\K[0-9.]+' "$COVERAGE_FILE" | head -1)
+          COVERAGE_PERCENT=$(echo "$COVERAGE * 100" | bc)
+          
+          echo "Code coverage: $COVERAGE_PERCENT%"
+          
+          if (( $(echo "$COVERAGE_PERCENT < 70" | bc -l) )); then
+            echo "❌ Code coverage is $COVERAGE_PERCENT%, below threshold of 70%"
+            exit 1
+          fi
+          echo "✅ Code coverage is $COVERAGE_PERCENT%, meets threshold of 70%"
+
+  security:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Check for vulnerable packages
+        run: |
+          echo "Checking for vulnerable NuGet packages..."
+          VULN_OUTPUT=$(dotnet list package --vulnerable 2>&1)
+          echo "$VULN_OUTPUT"
+          
+          # Check if critical vulnerabilities exist
+          if echo "$VULN_OUTPUT" | grep -i "critical"; then
+            echo "❌ Critical vulnerabilities detected!"
+            exit 1
+          fi
+          
+          # Check if any vulnerabilities exist
+          if echo "$VULN_OUTPUT" | grep -E "(high|critical)"; then
+            echo "⚠️ High/Critical vulnerabilities found in dependencies"
+            exit 1
+          fi
+          
+          echo "✅ No vulnerable packages detected"
+
+  package:
+    needs: [test, security]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+
+      - name: Restore dependencies
+        run: dotnet restore
+
+      - name: Publish Release
+        run: dotnet publish --configuration Release --output ./publish
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-app
+          path: ./publish
+          retention-days: 30
